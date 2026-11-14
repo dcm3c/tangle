@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.21
-// 01 Nov 2026
+// Version 0.4.22
+// 14 Nov 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -3404,6 +3404,36 @@ static int parseNums(const std::string& line, double* out, int maxN){
     return n;
 }
 
+// Why an air-gap (AGE) definition cannot be written as a sliding band, or an
+// empty string if it can. The ring builder (writePbcFile here, and femm-qt's own
+// copy fed through the library API) lays n nodes per sector into n1 = 360/span
+// rotated copies of a full ring of n0 = 360/(span/n) slots, so it needs equal
+// inner and outer counts and n1*n == n0: the span must tile a full circle.
+// Anything else used to overrun the ring buffers (heap corruption at exit).
+static std::string ageRingProblem(const AGEDef& age){
+    std::ostringstream m;
+    size_t ni=age.innerNodes.size(), no=age.outerNodes.size();
+    if(ni<1 || ni!=no || age.n!=(int)ni){
+        m<<"its inner and outer arcs carry different numbers of nodes ("
+         <<ni<<" vs "<<no<<")";
+        return m.str();
+    }
+    if(!(age.totalArcLength>0)){
+        m<<"it spans no angle";
+        return m.str();
+    }
+    int n=age.n;
+    double dtta=age.totalArcLength/n;
+    long n0=std::lround(360.0/dtta);
+    long n1=std::lround(360.0/age.totalArcLength);
+    if(n1<1 || n1*(long)n!=n0){
+        m<<"it spans "<<age.totalArcLength<<" degrees, which does not tile a full "
+           "circle (360 / span must be a whole number of copies)";
+        return m.str();
+    }
+    return std::string();
+}
+
 bool readFemFile(const std::string& filename,
                  std::vector<Point>& pts,
                  std::vector<Segment>& segs,
@@ -3999,9 +4029,53 @@ bool readFemFile(const std::string& filename,
         angleSort(age.outerNodes);
 
         age.n=(int)age.innerNodes.size();
-        if((int)age.outerNodes.size()!=age.n){
-            std::cerr<<"Warning: AGE '"<<age.name<<"' inner/outer node count mismatch ("
-                     <<age.innerNodes.size()<<" vs "<<age.outerNodes.size()<<")\n";
+
+        // An air-gap boundary must be ONE band: concentric inner and outer arcs
+        // around a single centre, covering the same angle. A property shared by
+        // the gaps of several copies of a machine (or any other arc set) used to
+        // be accepted with a warning and overran the ring buffers at output.
+        {
+            const char* why=nullptr;
+            std::ostringstream detail;
+            double tol=1e-6*std::max(info.ro, 1e-300);
+            double innerSpan=0, outerSpan=0;
+            for(int ai:info.arcIndices){
+                double ax=pts[arcs[ai].n0].x, ay=pts[arcs[ai].n0].y;
+                double bx=pts[arcs[ai].n1].x, by=pts[arcs[ai].n1].y;
+                double d=std::sqrt((bx-ax)*(bx-ax)+(by-ay)*(by-ay));
+                if(d<1e-30) continue;
+                double tta=arcs[ai].arcLength*M_PI/180.0;
+                double R=d/(2.0*std::sin(tta/2.0));
+                double tx=(bx-ax)/d, ty=(by-ay)/d;
+                double h=std::sqrt(std::max(0.0, R*R-d*d/4.0));
+                double acx=ax+(d/2.0)*tx+h*(-ty), acy=ay+(d/2.0)*ty+h*tx;
+                if(std::hypot(acx-info.cx, acy-info.cy)>tol){
+                    why="is assigned to arcs that are not concentric";
+                    detail<<" (centres ("<<acx<<", "<<acy<<") and ("
+                          <<info.cx<<", "<<info.cy<<"))";
+                    break;
+                }
+                if(std::fabs(R-info.ri)>tol && std::fabs(R-info.ro)>tol){
+                    why="is assigned to arcs at more than two radii";
+                    detail<<" ("<<info.ri<<", "<<R<<", "<<info.ro<<")";
+                    break;
+                }
+                (R>midR ? outerSpan : innerSpan) += arcs[ai].arcLength;
+            }
+            if(!why && std::fabs(innerSpan-outerSpan)>1e-6*std::max(innerSpan,outerSpan)){
+                why="has inner and outer arcs covering different angles";
+                detail<<" ("<<innerSpan<<" vs "<<outerSpan<<" degrees)";
+            }
+            std::string ring;
+            if(!why){ ring=ageRingProblem(age); if(!ring.empty()) why="cannot form a sliding band:"; }
+            if(why){
+                std::cerr<<"Error: air-gap boundary '"<<age.name<<"' "<<why
+                         <<(ring.empty() ? "" : " ")<<ring<<detail.str()<<".\n"
+                           "An air-gap boundary must be one band: concentric inner and outer\n"
+                           "arcs around a single centre, spanning 360/k degrees. Give each\n"
+                           "air gap its own boundary property.\n";
+                return false;
+            }
         }
         ageDefs.push_back(std::move(age));
     }
@@ -4031,12 +4105,25 @@ bool readFemFile(const std::string& filename,
             if(fmt==FMT_PERIODIC||fmt==FMT_ANTIPERIODIC) pbcFemArcs[bdryIdx].push_back(i);
         }
 
+        // A periodic property pairs exactly two entities, one per side. Any
+        // other count cannot be paired; it used to be a console warning, after
+        // which the boundary was meshed as a free (natural) boundary and the
+        // model solved to a wrong answer with nothing shown to GUI or headless
+        // users. Refuse it, like every other unpairable periodic boundary.
+        auto pbcCountError=[&](int bdryIdx, size_t count, const char* what){
+            bool anti=(bdryProps[bdryIdx].format==FMT_ANTIPERIODIC);
+            std::cerr<<"Error: "<<(anti?"anti-periodic":"periodic")<<" boundary '"
+                     <<bdryProps[bdryIdx].name<<"' is assigned to "<<count<<" "<<what
+                     <<(count==1?"":"s")<<"; it must be on exactly two, one per side.\n"
+                       "A periodic boundary property pairs two entities. Give each pair\n"
+                       "of sides its own boundary property.\n";
+        };
+
         // Pair straight segments
         for(auto& [bdryIdx, indices]:pbcFemSegs){
             if(indices.size()!=2){
-                std::cerr<<"Warning: PBC boundary '"<<bdryProps[bdryIdx].name
-                         <<"' has "<<indices.size()<<" segments (expected 2)\n";
-                continue;
+                pbcCountError(bdryIdx, indices.size(), "segment");
+                return false;
             }
             int type=(bdryProps[bdryIdx].format==FMT_PERIODIC)?0:1; // 0=periodic, 1=anti-periodic
             int fi0=indices[0], fi1=indices[1];
@@ -4054,18 +4141,23 @@ bool readFemFile(const std::string& filename,
         // Pair arc-derived chord segments
         for(auto& [bdryIdx, indices]:pbcFemArcs){
             if(indices.size()!=2){
-                std::cerr<<"Warning: PBC boundary '"<<bdryProps[bdryIdx].name
-                         <<"' has "<<indices.size()<<" arcs (expected 2)\n";
-                continue;
+                pbcCountError(bdryIdx, indices.size(), "arc");
+                return false;
             }
             int type=(bdryProps[bdryIdx].format==FMT_PERIODIC)?0:1;
             int ai0=indices[0], ai1=indices[1];
             auto [s0,n0]=femArcRange[ai0];
             auto [s1,n1]=femArcRange[ai1];
             if(n0!=n1){
-                std::cerr<<"Warning: PBC arcs '"<<bdryProps[bdryIdx].name
-                         <<"' have different chord counts ("<<n0<<" vs "<<n1<<")\n";
-                continue;
+                // The two arcs discretize to different numbers of chords
+                // (different angles or max-segment settings), so their nodes
+                // cannot be paired one to one.
+                std::cerr<<"Error: the two arcs of periodic boundary '"
+                         <<bdryProps[bdryIdx].name<<"' are divided into different "
+                           "numbers of segments ("<<n0<<" vs "<<n1<<"), so they cannot "
+                           "be paired.\nGive both arcs the same angle and the same "
+                           "maximum segment size.\n";
+                return false;
             }
             // Tag all arc chord segments with pbc_type and DECLARED side —
             // orientation and node pairing are handled by buildPbcTwinFromCDT.
@@ -4291,10 +4383,14 @@ void writePbcFile(const std::string& fn, const Mesh& mesh, const Options& opts){
     // Replicates FEMM's writepoly.cpp FunnyOnWritePoly() AGE output format.
     // Builds full-circle rings by rotating sector nodes through periodicity copies,
     // using conjugate rotation to compute angular positions in element units.
-    f<<mesh.age_defs.size()<<"\n";
+    size_t nAgeOut=0;
+    for(auto& age:mesh.age_defs) if(age.n>=1 && ageRingProblem(age).empty()) nAgeOut++;
+    f<<nAgeOut<<"\n";
     for(auto& age:mesh.age_defs){
         int n=age.n; // nodes per ring in one sector
-        if(n<1) continue;
+        // Validated upstream; this only guarantees the ring buffers below are
+        // never indexed out of range, whatever reaches the writer.
+        if(n<1 || !ageRingProblem(age).empty()) continue;
         double dtta=age.totalArcLength/n; // angular spacing per element (degrees)
         int n0=(int)std::round(360.0/dtta); // total elements in full 360° ring
         int n1=(int)std::round(360.0/age.totalArcLength); // number of periodicity copies
@@ -4879,6 +4975,18 @@ static int runMeshPipeline(Mesh& mesh, const Options& opts)
     // -C selects the coarser default (bbDiag*1e-6) or an explicit value.
     if(opts.pslg)
         cleanPSLG(mesh, opts.clean_pslg ? opts.clean_tol : -2.0, opts.quiet);
+
+    // The reader verified every air-gap band, but merging near-duplicate nodes
+    // can fold two ring nodes into one and unbalance the rings. Refuse rather
+    // than hand the ring builder lists it would overrun.
+    for(auto& age:mesh.age_defs){
+        std::string why=ageRingProblem(age);
+        if(!why.empty()){
+            std::cerr<<"Error: air-gap boundary '"<<age.name<<"' cannot form a sliding "
+                       "band after merging near-duplicate nodes: "<<why<<".\n";
+            return TANGLE_ERR_MESH;
+        }
+    }
 
     // 1. Delaunay triangulation
     buildDelaunay(mesh);

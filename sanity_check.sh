@@ -29,7 +29,7 @@ ex/A ex/airfoil_exterior ex/airfoil_interior ex/double_hex ex/double_hex3 ex/la"
 
 # .fem battery: native FEMM reader; outputs <base>.node/.ele (no .1.).
 # 2horseAGE is the PBC+AGE exerciser (5 anti-periodic pairs + air gap element).
-FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst"
+FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst age_sector"
 
 # Other FEMM physics (heat .feh, electrostatics .fee): BdryFormat numbering for
 # periodic/anti-periodic differs per physics type and nothing else covers it.
@@ -41,6 +41,14 @@ OTHER="heat_rad.feh heat_per.feh heat_anti.feh strips.fee"
 # vertex outside the vertex list is a parse error (3); before the check it was
 # undefined behavior (segfault or runaway memory in the arc chordizer).
 NEG_POLY="pbc_mismatch:4 badseg_idx:3 badarc_idx:3"
+# FEMM inputs that MUST be refused. age_twocopy: one air-gap property shared by
+# two copies of a machine (non-concentric arcs); age_span100: a single clean band
+# spanning 100 degrees, which cannot tile a circle. Both overran the AGE ring
+# buffers and died with heap corruption after writing output (before 0.4.22).
+# pbc_foursegs / pbc_oneseg: a periodic property on four segments, or on one. It
+# must be on exactly two; these used to mesh with only a console warning and the
+# boundary silently left open (natural), i.e. a wrong answer.
+NEG_FEM="age_twocopy:3 age_span100:3 pbc_foursegs:3 pbc_oneseg:3"
 
 # Fast O(n) validity check. Prints "<tris> <inverted> <degenerate>" or "ERR".
 chk() {  # $1=node $2=ele
@@ -126,6 +134,18 @@ for fx in $NEG_POLY; do
   else
     extra=""; [ -f "${f}.1.node" ] && extra=", output written"
     printf "%-26s %10s %6s %6s  %7s  <<< FAIL (expected exit %d, got %d%s)\n" "$f" - - - - "$want" "$e" "$extra"; fail=$((fail+1))
+  fi
+done
+for fx in $NEG_FEM; do
+  f=${fx%%:*}; want=${fx##*:}
+  [ -f "${f}.fem" ] || { skip=$((skip+1)); continue; }
+  rm -f "${f}.node" "${f}.ele" "${f}.pbc"
+  timeout "$TIMEOUT" $TANGLE -Q "${f}.fem" >/dev/null 2>&1; e=$?
+  if [ $e -eq "$want" ] && [ ! -f "${f}.node" ]; then
+    printf "%-26s %10s %6s %6s  %7s  ok (refused, exit %d)\n" "${f}.fem" - - - - "$e"; pass=$((pass+1))
+  else
+    extra=""; [ -f "${f}.node" ] && extra=", output written"
+    printf "%-26s %10s %6s %6s  %7s  <<< FAIL (expected exit %d, got %d%s)\n" "${f}.fem" - - - - "$want" "$e" "$extra"; fail=$((fail+1))
   fi
 done
 
