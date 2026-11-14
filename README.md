@@ -1,6 +1,6 @@
 # tangle
 
-**Version 0.4.21** — 01 Nov 2026
+**Version 0.4.22** — 14 Nov 2026
 
 A 2D constrained Delaunay triangulation and quality mesh generation tool,
 implemented in C++17. File format compatible with Shewchuk's
