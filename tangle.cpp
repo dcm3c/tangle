@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.22
-// 14 Nov 2026
+// Version 0.4.23
+// 19 Nov 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -2167,6 +2167,29 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
     for(int si=0;si<(int)mesh.segments.size();si++)
         edgeToSeg[edgeKey(mesh.segments[si].v0,mesh.segments[si].v1)]=si;
 
+    // Which side(s) of each segment carry mesh: bit 0 = left of v0->v1, bit 1 =
+    // right. A boundary segment has triangles on one side only. A candidate
+    // point on the unmeshed side cannot encroach it: it is not visible from the
+    // segment and belongs to a different part of the mesh (Triangle tests only
+    // the apexes of the triangles adjacent to a subsegment, which is the same
+    // rule). Without this, two boundaries that close in on each other across a
+    // gap (a Kelvin exterior circle touching the main boundary) encroached each
+    // other through the gap and, with periodic partners split in lockstep,
+    // halved each other down to the floating-point floor. Sub-segments keep
+    // their parent's orientation, so they inherit its mask on a split. Mask 0
+    // (no adjacent triangle found) is treated as "both sides", as before.
+    std::vector<unsigned char> segSide(mesh.segments.size(), 0);
+    for(const auto& tr : mesh.triangles){
+        if(tr.v[0]<0) continue;
+        for(int j=0;j<3;j++){
+            int a=tr.v[j], b=tr.v[(j+1)%3];
+            auto it=edgeToSeg.find(edgeKey(a,b));
+            if(it==edgeToSeg.end()) continue;
+            // The triangle is CCW, so it lies to the left of a->b.
+            segSide[it->second] |= (mesh.segments[it->second].v0==a) ? 1 : 2;
+        }
+    }
+
     // Vertex -> constrained-subsegment neighbor vertices, maintained across
     // splits. Used by the corner-aligned split rule (splitFraction) below.
     std::vector<std::vector<int>> segAdj(mesh.vertices.size());
@@ -2285,6 +2308,29 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
 
         int midIdx=insertPointLawson(mesh,mid,hintTri,constrainedEdges,outAffected);
         if(midIdx<0){
+            // The point was located from the hint (or, with no hint, from
+            // triangle 0). That walk cannot cross between mesh components that
+            // touch only at a node, and its tolerance can then settle on a tiny
+            // triangle of the WRONG component next to that node, where the
+            // insertion is (rightly) rejected. The split point lies on this
+            // segment, so a triangle that has the segment as an edge is always
+            // a correct starting point: retry once from there. This is what a
+            // PBC partner split needs when the two sides of the pair meet at a
+            // node (a Kelvin exterior circle touching the main boundary): the
+            // partner is split with no hint, right after a split next door.
+            int edgeTri=-1;
+            for(int ti=0;ti<(int)mesh.triangles.size() && edgeTri<0;ti++){
+                const auto& tr=mesh.triangles[ti];
+                if(tr.v[0]<0) continue;
+                for(int j=0;j<3;j++){
+                    int a=tr.v[j], b=tr.v[(j+1)%3];
+                    if((a==seg.v0&&b==seg.v1)||(a==seg.v1&&b==seg.v0)){ edgeTri=ti; break; }
+                }
+            }
+            if(edgeTri>=0 && edgeTri!=hintTri)
+                midIdx=insertPointLawson(mesh,mid,edgeTri,constrainedEdges,outAffected);
+        }
+        if(midIdx<0){
             constrainedEdges.insert(ek);
             edgeToSeg[ek]=si;
             gridAddSeg(si);
@@ -2312,6 +2358,8 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
         mesh.segments[si]=s1;
         int newSi=(int)mesh.segments.size();
         mesh.segments.push_back(s2);
+        if((int)segSide.size()<=newSi) segSide.resize(newSi+1, 0);
+        segSide[newSi]=segSide[si];   // same line, same orientation, same sides
         constrainedEdges.insert(edgeKey(s1.v0,s1.v1));
         constrainedEdges.insert(edgeKey(s2.v0,s2.v1));
         edgeToSeg[edgeKey(s1.v0,s1.v1)]=si;
@@ -2381,7 +2429,18 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
             for(int si:segGrid[cx*gNY+cy]){
                 auto& b=segBounds[si]; // no_split folded in as r2=-1 sentinel
                 double dd2=(px-b.cx)*(px-b.cx)+(py-b.cy)*(py-b.cy);
-                if(dd2<b.r2) return si;
+                if(dd2<b.r2){
+                    unsigned char side=segSide[si];
+                    if(side==1 || side==2){
+                        const auto& sg=mesh.segments[si];
+                        double o=orient2d_xy(mesh.vertices[sg.v0].x,mesh.vertices[sg.v0].y,
+                                             mesh.vertices[sg.v1].x,mesh.vertices[sg.v1].y,
+                                             px,py);
+                        // On the unmeshed side: not an encroachment.
+                        if((side==1 && o<0.0) || (side==2 && o>0.0)) continue;
+                    }
+                    return si;
+                }
             }
         }
         return -1;
@@ -3899,6 +3958,34 @@ bool readFemFile(const std::string& filename,
             arcs[ai].maxSideLength=myMaxSideLength;
     }
 
+    // ----- One chord count per periodic pair of arcs -----
+    // The two arcs of a periodic (or anti-periodic) pair must divide into the
+    // same number of chords to be paired node for node. FEMM takes the count
+    // from the FIRST arc of the pair and uses it for both (bd_writepoly.cpp,
+    // periodic arc branch); the second arc's own angle and maximum segment are
+    // not consulted. Counting each arc on its own instead let rounding split a
+    // pair: two one-degree arcs at 0.5 degree, stored as 1.0000000000000004 and
+    // 0.99999999999999867, gave ceil() = 3 and 2 and the pair was refused.
+    std::vector<int> arcChordOverride(arcs.size(), 0);
+    {
+        std::map<int,std::vector<int>> perArcs; // bdryIdx -> arc indices, file order
+        for(int i=0;i<(int)arcs.size();i++){
+            int bmark=arcs[i].marker;
+            if(bmark>=0) continue;
+            int bdryIdx=(-bmark)-2;
+            if(bdryIdx<0||bdryIdx>=(int)bdryProps.size()) continue;
+            int fmt=bdryProps[bdryIdx].format;
+            if(fmt==FMT_PERIODIC||fmt==FMT_ANTIPERIODIC) perArcs[bdryIdx].push_back(i);
+        }
+        for(auto& [bdryIdx, idx]:perArcs){
+            if(idx.size()!=2) continue;   // wrong count: refused further down
+            const auto& first=arcs[idx[0]];
+            int k=(int)std::ceil(first.arcLength/first.maxSideLength);
+            if(k<1) k=1;
+            arcChordOverride[idx[1]]=k;
+        }
+    }
+
     // ----- Process arc segments: discretize into chord segments -----
     std::vector<std::pair<int,int>> femArcRange(arcs.size());
     for(int ai=0;ai<(int)arcs.size();ai++){
@@ -3919,6 +4006,7 @@ bool readFemFile(const std::string& filename,
         double cy=ay + (d/2.0)*ty + h*(tx);
 
         int k=(int)std::ceil(arc.arcLength/arc.maxSideLength);
+        if(arcChordOverride[ai]>0) k=arcChordOverride[ai]; // second arc of a periodic pair
         if(k<1) k=1;
 
         if(k==1){

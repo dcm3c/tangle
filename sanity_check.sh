@@ -24,12 +24,12 @@ ANGLE="${ANGLE:-30}"
 #  encloses no area -- Triangle and tangle both produce an empty mesh, and
 #  tangle now reports that as an error rather than writing empty output.)
 POLY="myExample rmb motor1 motor2 roters1b CircleOnBoundary bubbles dslim1 \
-bigGrid2 grid2 grid3 grid4 lrk two_circles wedge_pbc adjpbc nearline vf test_orig \
+bigGrid2 grid2 grid3 grid4 lrk two_circles wedge_pbc adjpbc nearline vf test_orig kelvin_half kelvin_touch \
 ex/A ex/airfoil_exterior ex/airfoil_interior ex/double_hex ex/double_hex3 ex/la"
 
 # .fem battery: native FEMM reader; outputs <base>.node/.ele (no .1.).
 # 2horseAGE is the PBC+AGE exerciser (5 anti-periodic pairs + air gap element).
-FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst age_sector"
+FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst age_sector kelvin_arcround kelvin_touch"
 
 # Other FEMM physics (heat .feh, electrostatics .fee): BdryFormat numbering for
 # periodic/anti-periodic differs per physics type and nothing else covers it.
@@ -179,7 +179,12 @@ if [ -f 2horseAGE.pbc ] && [ -f 2horseAGE_dup.pbc ]; then
   ok=1; for e in node ele pbc; do cmp -s "2horseAGE.$e" "2horseAGE_dup.$e" || ok=0; done
   check "2horseAGE_dup == 2horseAGE" $ok "node/ele/pbc byte-identical after merging the duplicate point"
 fi
-for f in kelvin_half kelvin_half_auxfirst; do
+# kelvin_arcround: the two arcs of one periodic pair differ only in the last
+# digits of their angle; a per-arc ceil() gave 19 vs 18 chords and refused the
+# pair. kelvin_touch (.fem and .poly): the exterior circle TOUCHES the main
+# boundary, so one node ends both arcs of a pair; refinement used to cascade at
+# that node and leave unmatched periodic segments (exit 4).
+for f in kelvin_half kelvin_half_auxfirst kelvin_arcround kelvin_touch kelvin_half.1 kelvin_touch.1; do
   [ -f "$f.node" ] || continue
   read m ty ax axp <<< "$(pbcinfo $f.node $f.pbc)"
   [ "$ax" -gt 0 ] && [ "$ax" = "$axp" ] && ok=1 || ok=0

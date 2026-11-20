@@ -2185,6 +2185,26 @@ def refine_quality(mesh, opts, n_input_verts):
         grid_add_seg(si)
         edge_to_seg[edge_key(mesh.segments[si].v0, mesh.segments[si].v1)] = si
 
+    # Which side(s) of each segment carry mesh: bit 0 = left of v0->v1, bit 1 =
+    # right. A boundary segment has triangles on one side only, and a candidate
+    # point on the unmeshed side cannot encroach it (it is not visible from the
+    # segment; Triangle tests only the apexes of the adjacent triangles, which
+    # is the same rule). Without this, two boundaries that close in on each
+    # other across a gap (a Kelvin exterior circle touching the main boundary)
+    # encroached each other through the gap and, with periodic partners split
+    # in lockstep, halved each other down to the floating-point floor.
+    # Sub-segments inherit the mask on a split. Mask 0 means "both sides".
+    seg_side = [0] * len(mesh.segments)
+    for tr in mesh.triangles:
+        if tr.v[0] < 0:
+            continue
+        for j in range(3):
+            a, b = tr.v[j], tr.v[(j + 1) % 3]
+            si = edge_to_seg.get(edge_key(a, b), -1)
+            if si >= 0:
+                # The triangle is CCW, so it lies to the left of a->b.
+                seg_side[si] |= 1 if mesh.segments[si].v0 == a else 2
+
     # Vertex -> constrained-subsegment neighbor vertices, maintained across
     # splits. Used by the corner-aligned split rule (split_fraction) below.
     seg_adj = [[] for _ in range(len(mesh.vertices))]
@@ -2295,6 +2315,26 @@ def refine_quality(mesh, opts, n_input_verts):
 
         mid_idx = insert_point_lawson(mesh, mid, hint_tri, constrained_edges, out_affected)
         if mid_idx < 0:
+            # Located from the hint (or, with none, from triangle 0), the point
+            # can end up in a tiny triangle of the WRONG mesh component next to
+            # a node where two components touch, where the insertion is rejected.
+            # A triangle that has this segment as an edge is always a correct
+            # start: retry once from there (needed by a PBC partner split when
+            # the two sides of the pair meet at a node).
+            edge_tri = -1
+            for ti, tr in enumerate(mesh.triangles):
+                if tr.v[0] < 0:
+                    continue
+                for j in range(3):
+                    a, b = tr.v[j], tr.v[(j + 1) % 3]
+                    if (a == seg.v0 and b == seg.v1) or (a == seg.v1 and b == seg.v0):
+                        edge_tri = ti
+                        break
+                if edge_tri >= 0:
+                    break
+            if edge_tri >= 0 and edge_tri != hint_tri:
+                mid_idx = insert_point_lawson(mesh, mid, edge_tri, constrained_edges, out_affected)
+        if mid_idx < 0:
             constrained_edges.add(ek)
             edge_to_seg[ek] = si
             grid_add_seg(si)
@@ -2322,6 +2362,9 @@ def refine_quality(mesh, opts, n_input_verts):
         mesh.segments[si] = s1
         new_si = len(mesh.segments)
         mesh.segments.append(s2)
+        while len(seg_side) <= new_si:
+            seg_side.append(0)
+        seg_side[new_si] = seg_side[si]   # same line, same orientation, same sides
         ek1 = edge_key(s1.v0, s1.v1)
         ek2 = edge_key(s2.v0, s2.v1)
         constrained_edges.add(ek1)
@@ -2392,6 +2435,12 @@ def refine_quality(mesh, opts, n_input_verts):
                     sr2 = ((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y)) * 0.25
                     dd2 = (px-mx2)*(px-mx2)+(py-my2)*(py-my2)
                     if dd2 < sr2:
+                        side = seg_side[si]
+                        if side == 1 or side == 2:
+                            o = orient2d_xy(sa.x, sa.y, sb.x, sb.y, px, py)
+                            # On the unmeshed side: not an encroachment.
+                            if (side == 1 and o < 0.0) or (side == 2 and o > 0.0):
+                                continue
                         return si
         return -1
 
