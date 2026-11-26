@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.23
-// 19 Nov 2026
+// Version 0.4.24
+// 25 Nov 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -180,11 +180,6 @@ static double EPS = EPS_SCALE;
 // (reduce angle threshold for triangles with all edges < bboxDiag * CLOSE_ENOUGH).
 // Matches FEMM's CLOSE_ENOUGH in document.cpp.
 static const double CLOSE_ENOUGH = 1e-6;
-
-// Reduced minimum angle (degrees) for tiny triangles in locally dense
-// regions (e.g. near-coincident input vertices) where the full minimum
-// angle is unachievable, but some refinement is still worthwhile.
-static const double TINY_TRI_ANGLE = 15.0;
 
 // Hard cap on the requested minimum angle (degrees).  Delaunay refinement is
 // only guaranteed to terminate below ~33.8° (Ruppert/Shewchuk); Applied to BOTH
@@ -2631,8 +2626,8 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
                 }
             }
             // (A tiny-triangle acceptance used to live here: all edges below
-            // bbDiag*CLOSE_ENOUGH => accept at TINY_TRI_ANGLE instead of the
-            // full threshold, on the theory that near-coincident input
+            // bbDiag*CLOSE_ENOUGH => accept at a reduced 15-degree angle instead
+            // of the full threshold, on the theory that near-coincident input
             // vertices make the full angle unachievable. Like the ordering
             // switch above, it was guarding the absolute-EPS circumcenter
             // bug; with that fixed, refinement resolves gaps all the way
@@ -5275,8 +5270,50 @@ static int runMeshPipeline(Mesh& mesh, const Options& opts)
         mesh.vertices=newPts;
         for(auto& t:mesh.triangles){t.v[0]=vremap[t.v[0]];t.v[1]=vremap[t.v[1]];t.v[2]=vremap[t.v[2]];}
         for(auto& e:mesh.edges){e.first=vremap[e.first];e.second=vremap[e.second];}
-        for(auto& s:mesh.segments){s.v0=vremap[s.v0];s.v1=vremap[s.v1];}
-        for(auto& p:mesh.pbc_pairs){p.node_a=vremap[p.node_a];p.node_b=vremap[p.node_b];}
+        // A segment or periodic pair that lost an endpoint (a line inside a hole
+        // or outside the domain: its vertex is on no triangle) is DROPPED, not
+        // kept with index -1. It bounds nothing that was meshed, and a -1 left in
+        // the list was read out of range by the RCM pass below and handed to
+        // library consumers as a garbage index.
+        {
+            size_t w=0;
+            std::vector<int> segRemap(mesh.segments.size(),-1);
+            for(size_t i=0;i<mesh.segments.size();i++){
+                auto s=mesh.segments[i];
+                int a=vremap[s.v0], b=vremap[s.v1];
+                if(a<0||b<0) continue;
+                s.v0=a; s.v1=b; segRemap[i]=(int)w; mesh.segments[w++]=s;
+            }
+            mesh.segments.resize(w);
+            // Partner indices follow the compaction (a dropped partner -> none).
+            for(auto& s:mesh.segments)
+                if(s.pbc_partner>=0) s.pbc_partner=segRemap[s.pbc_partner];
+            w=0;
+            for(auto& p:mesh.pbc_pairs){
+                int a=vremap[p.node_a], b=vremap[p.node_b];
+                if(a<0||b<0) continue;
+                p.node_a=a; p.node_b=b; mesh.pbc_pairs[w++]=p;
+            }
+            mesh.pbc_pairs.resize(w);
+        }
+        // The air-gap (AGE) ring lists are vertex indices too and must follow the
+        // renumbering. cleanPSLG and the RCM pass remap them; this step did not,
+        // so one input point on no triangle listed before the ring nodes (a stray
+        // point outside the model, a centre point in an unmeshed shaft) shifted
+        // every sliding-band reference by one: the model meshed, the periodic
+        // pairs were right, and the band coupled the wrong nodes with no error.
+        for(auto& age:mesh.age_defs){
+            for(auto* ring : {&age.innerNodes, &age.outerNodes})
+                for(auto& nd : *ring){
+                    nd=vremap[nd];
+                    if(nd<0){
+                        std::cerr<<"Error: air-gap boundary '"<<age.name<<"' has a node "
+                                   "that is on no element: the band must have mesh on "
+                                   "both sides.\n";
+                        return TANGLE_ERR_MESH;
+                    }
+                }
+        }
     }
 
     // 9. Reverse Cuthill-McKee reordering + element sort by region

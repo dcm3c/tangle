@@ -3708,12 +3708,32 @@ def main():
         for t in mesh.triangles:
             t.v = [vremap[t.v[0]], vremap[t.v[1]], vremap[t.v[2]]]
         mesh.edges = [(vremap[a], vremap[b]) for a, b in mesh.edges]
+        # A segment or periodic pair that lost an endpoint (a line inside a hole
+        # or outside the domain: its vertex is on no triangle) is DROPPED. Kept
+        # with index -1 it would silently mean "the last vertex" in every later
+        # use. It bounds nothing that was meshed.
+        kept = []
+        seg_remap = [-1] * len(mesh.segments)
+        for i, s in enumerate(mesh.segments):
+            a, b = vremap[s.v0], vremap[s.v1]
+            if a < 0 or b < 0:
+                continue
+            s.v0, s.v1 = a, b
+            seg_remap[i] = len(kept)
+            kept.append(s)
+        mesh.segments = kept
+        # Partner indices follow the compaction (a dropped partner -> none).
         for s in mesh.segments:
-            s.v0 = vremap[s.v0]
-            s.v1 = vremap[s.v1]
+            if s.pbc_partner >= 0:
+                s.pbc_partner = seg_remap[s.pbc_partner]
+        kept = []
         for p in mesh.pbc_pairs:
-            p.node_a = vremap[p.node_a]
-            p.node_b = vremap[p.node_b]
+            a, b = vremap[p.node_a], vremap[p.node_b]
+            if a < 0 or b < 0:
+                continue
+            p.node_a, p.node_b = a, b
+            kept.append(p)
+        mesh.pbc_pairs = kept
 
     # Reverse Cuthill-McKee reordering + element sort
     if opts.reorder:

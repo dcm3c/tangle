@@ -29,7 +29,7 @@ ex/A ex/airfoil_exterior ex/airfoil_interior ex/double_hex ex/double_hex3 ex/la"
 
 # .fem battery: native FEMM reader; outputs <base>.node/.ele (no .1.).
 # 2horseAGE is the PBC+AGE exerciser (5 anti-periodic pairs + air gap element).
-FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst age_sector kelvin_arcround kelvin_touch"
+FEM="Antunes lrk my_SPM_motor roters1b bigModel TinyTriAngleTest 2horseAGE 2horseAGE_dup kelvin_half kelvin_half_auxfirst age_sector age_stray kelvin_arcround kelvin_touch"
 
 # Other FEMM physics (heat .feh, electrostatics .fee): BdryFormat numbering for
 # periodic/anti-periodic differs per physics type and nothing else covers it.
@@ -200,6 +200,60 @@ heatcheck() {  # $1=base $2=expected types ("-" = no .pbc at all)
   if [ "$2" = "-" ]; then [ "$m" = 0 ] && ok=1 || ok=0; else [ "$m" -gt 0 ] && [ "$ty" = "$2" ] && ok=1 || ok=0; fi
   check "$1 pairing" $ok "$m pairs, types $ty (expected $2)"
 }
+# age_stray = age_sector plus one unconnected point listed FIRST (make_age_stray.py).
+# The point is on no triangle, so the jettison step removes it and renumbers the
+# rest; through 0.4.23 the air-gap ring lists were not renumbered and every band
+# reference pointed at the wrong node (inner ring on the outer circle), exit 0.
+# The two meshes differ slightly (insertion order), so compare the band rows by
+# node POSITION: radius@angle of each of the four nodes, plus the weights.
+bandrows() {  # $1=node $2=pbc
+  python - "$1" "$2" <<'PY4'
+import sys, math
+L = open(sys.argv[1]).read().splitlines(); n = int(L[0].split()[0])
+V = {}
+for r in L[1:n+1]:
+    t = r.split(); V[int(t[0])] = (float(t[1]), float(t[2]))
+P = open(sys.argv[2]).read().splitlines(); m = int(P[0]); k = m + 1
+nage = int(P[k]); k += 1; rows = []
+for a in range(nage):
+    cnt = int(P[k+1].split()[8]); k += 2
+    for j in range(cnt + 1):
+        t = P[k+j].split()
+        rows.append(" ".join("%.4f@%.4f" % (math.hypot(*V[int(i)]), math.degrees(math.atan2(V[int(i)][1], V[int(i)][0]))) for i in t[0::2]) + " " + " ".join(t[1::2]))
+    k += cnt + 1
+print(len(rows)); print(chr(10).join(sorted(rows)))
+PY4
+}
+if [ -f age_sector.pbc ] && [ -f age_stray.pbc ]; then
+  a=$(bandrows age_sector.node age_sector.pbc); b=$(bandrows age_stray.node age_stray.pbc)
+  [ -n "$a" ] && [ "$a" = "$b" ] && ok=1 || ok=0
+  check "age_stray band == age_sector" $ok "$(echo "$b" | head -1) band rows compared by node position"
+fi
+
+# seg_in_hole: a segment wholly inside a hole. With -j its vertices are jettisoned
+# and the segment must be dropped from the output .poly; it used to be written with
+# an out-of-range endpoint (index -1 internally, read out of range by the RCM pass).
+if [ -f seg_in_hole.poly ]; then
+  rm -f seg_in_hole.1.node seg_in_hole.1.ele seg_in_hole.1.poly
+  timeout "$TIMEOUT" $TANGLE -pjq${ANGLE} -Q seg_in_hole.poly >/dev/null 2>&1
+  res=$(python - seg_in_hole.1.node seg_in_hole.1.poly <<'PY5'
+import sys
+try:
+    N = int(open(sys.argv[1]).readline().split()[0])
+    L = [l for l in open(sys.argv[2]).read().splitlines() if l and not l.startswith('#')]
+    nv = int(L[0].split()[0]); i = 1 + nv
+    ns = int(L[i].split()[0])
+    bad = sum(1 for l in L[i+1:i+1+ns] if min(map(int, l.split()[1:3])) < 1 or max(map(int, l.split()[1:3])) > N)
+    print(ns, bad)
+except Exception:
+    print("0 -1")
+PY5
+)
+  read ns bad <<< "$res"
+  [ "$bad" = 0 ] && [ "$ns" -gt 0 ] && ok=1 || ok=0
+  check "seg_in_hole -j segments" $ok "$ns output segments, $bad with an endpoint that is not a node"
+fi
+
 heatcheck heat_rad  -    # radiation (BdryFormat 3) is NOT periodic
 heatcheck heat_per  0    # heat periodic is 4
 heatcheck heat_anti 1    # heat anti-periodic is 5
