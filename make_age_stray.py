@@ -3,11 +3,13 @@
 # listed FIRST, so every other point's index moves up by one.
 #
 # The point is on no triangle, so the mesher's "jettison unused vertices" step
-# removes it and renumbers everything after it. Through 0.6.10 that step did
+# removes it and renumbers everything after it. Through 0.4.23 that step did
 # not renumber the air-gap ring lists: every sliding-band reference then
 # pointed at a different node (the inner ring at the outer ring's radius, the
-# outer ring at the stator bore), with no error. The mesh and the band of
-# age_stray.fem must be the same as age_sector.fem's.
+# outer ring at the stator bore), with no error. The band of age_stray.fem,
+# compared by node position, must be the same as age_sector.fem's (the two
+# meshes differ slightly elsewhere, because the extra point changes the
+# insertion order).
 #
 #   python make_age_stray.py age_sector.fem age_stray.fem
 import sys
