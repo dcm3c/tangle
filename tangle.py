@@ -9,8 +9,8 @@ Author: David Meeker
 Generated with the assistance of Claude Code
 Translated from tangle.cpp
 
-Version 0.4.24
-25 Nov 2026
+Version 0.4.25
+30 Nov 2026
 
 Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 
@@ -1368,6 +1368,72 @@ def enforce_constraints(mesh, quiet):
                 else:
                     tt = ear_clip(poly_chain)
                     new_tris_cav = tt if len(tt) == max(0, len(poly_chain) - 2) else []
+
+            # Vertices ENCLOSED by the corridor. The polygon is the corridor's
+            # outer boundary, but the crossed triangles can wrap right around a
+            # vertex (two neighbouring vertices on one side of the segment whose
+            # two shared triangles both reach across it). Every triangle at such a
+            # vertex is in the corridor, so it is on no boundary edge and not in
+            # the polygon; retriangulating the polygon alone deleted the vertex
+            # from the mesh, and any segment ending there could never be enforced.
+            # Put each one back by splitting the new triangle (or the pair sharing
+            # the edge) it lies in; if that is not possible, decline, and the
+            # segment goes to the midpoint-split fallback.
+            if new_tris_cav:
+                new_tris_cav = [tuple(t) for t in new_tris_cav]
+                on_poly = set(poly_chain)
+                enclosed = sorted({v for ti in crossed_set for v in mesh.triangles[ti].v
+                                   if v not in on_poly})
+                for v in enclosed:
+                    placed = False
+                    pv = mesh.vertices[v]
+                    for k in range(len(new_tris_cav)):
+                        a, b, c = new_tris_cav[k]
+                        o = (orient2d(mesh.vertices[a], mesh.vertices[b], pv),
+                             orient2d(mesh.vertices[b], mesh.vertices[c], pv),
+                             orient2d(mesh.vertices[c], mesh.vertices[a], pv))
+                        if o[0] < 0.0 or o[1] < 0.0 or o[2] < 0.0:
+                            continue                       # not in this one
+                        nz = (o[0] == 0.0) + (o[1] == 0.0) + (o[2] == 0.0)
+                        if nz == 0:
+                            # strictly inside: 1 -> 3
+                            new_tris_cav[k] = (a, b, v)
+                            new_tris_cav.append((b, c, v))
+                            new_tris_cav.append((c, a, v))
+                            placed = True
+                        elif nz == 1:
+                            # on one edge (e0,e1), apex ap: split it and the
+                            # triangle on the other side of that edge, 2 -> 4
+                            if o[0] == 0.0:
+                                e0, e1, ap = a, b, c
+                            elif o[1] == 0.0:
+                                e0, e1, ap = b, c, a
+                            else:
+                                e0, e1, ap = c, a, b
+                            if (e0 == su and e1 == sv) or (e0 == sv and e1 == su):
+                                break                      # on the segment itself
+                            k2, ap2 = -1, -1
+                            for m in range(len(new_tris_cav)):
+                                if m == k:
+                                    continue
+                                tm = new_tris_cav[m]
+                                for j in range(3):
+                                    if tm[j] == e1 and tm[(j + 1) % 3] == e0:
+                                        k2, ap2 = m, tm[(j + 2) % 3]
+                                        break
+                                if k2 >= 0:
+                                    break
+                            if k2 < 0:
+                                break                      # on the corridor boundary
+                            new_tris_cav[k] = (e0, v, ap)
+                            new_tris_cav[k2] = (e1, v, ap2)
+                            new_tris_cav.append((v, e1, ap))
+                            new_tris_cav.append((v, e0, ap2))
+                            placed = True
+                        break                              # found its triangle (or failed)
+                    if not placed:
+                        new_tris_cav = []
+                        break
 
             if new_tris_cav:
                 crossed_vec = sorted(crossed_set)

@@ -24,7 +24,7 @@ ANGLE="${ANGLE:-30}"
 #  encloses no area -- Triangle and tangle both produce an empty mesh, and
 #  tangle now reports that as an error rather than writing empty output.)
 POLY="myExample rmb motor1 motor2 roters1b CircleOnBoundary bubbles dslim1 \
-bigGrid2 grid2 grid3 grid4 lrk two_circles wedge_pbc adjpbc nearline vf test_orig kelvin_half kelvin_touch \
+bigGrid2 grid2 grid3 grid4 lrk two_circles wedge_pbc adjpbc nearline vf test_orig kelvin_half kelvin_touch corridor_spur \
 ex/A ex/airfoil_exterior ex/airfoil_interior ex/double_hex ex/double_hex3 ex/la"
 
 # .fem battery: native FEMM reader; outputs <base>.node/.ele (no .1.).

@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.24
-// 25 Nov 2026
+// Version 0.4.25
+// 30 Nov 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -1263,6 +1263,71 @@ int enforceConstraints(Mesh& mesh, bool quiet){
                         } else {
                             auto tt=earClip(poly);
                             if((int)tt.size()==std::max(0,(int)poly.size()-2)) newTris=tt;
+                        }
+                    }
+
+                    // Vertices ENCLOSED by the corridor. The polygon above is the
+                    // corridor's outer boundary, but the crossed triangles can wrap
+                    // right around a vertex: two neighbouring vertices on one side of
+                    // the segment whose two shared triangles both reach across it
+                    // (a short side of one thin rectangle next to a long side of
+                    // another). Every triangle at such a vertex is in the corridor, so
+                    // it is on no boundary edge and the polygon does not contain it.
+                    // Retriangulating the polygon alone deleted the vertex from the
+                    // mesh: any segment ending there could then never be enforced
+                    // ("could not be enforced after repeated splitting"), and a free
+                    // node was lost without a word. Put each enclosed vertex back by
+                    // splitting the new triangle (or the pair sharing the edge) it lies
+                    // in. If that is not possible, decline the retriangulation; the
+                    // segment then goes to the midpoint-split fallback.
+                    if(!newTris.empty()){
+                        std::set<int> onPoly(poly.begin(), poly.end());
+                        std::set<int> enclosed;
+                        for(int ti : crossedSet)
+                            for(int j=0;j<3;j++){
+                                int v=mesh.triangles[ti].v[j];
+                                if(!onPoly.count(v)) enclosed.insert(v);
+                            }
+                        for(int v : enclosed){
+                            bool placed=false;
+                            for(size_t k=0;k<newTris.size() && !placed;k++){
+                                int a=newTris[k][0], b=newTris[k][1], c=newTris[k][2];
+                                double o[3]={orient2d(mesh.vertices[a],mesh.vertices[b],mesh.vertices[v]),
+                                             orient2d(mesh.vertices[b],mesh.vertices[c],mesh.vertices[v]),
+                                             orient2d(mesh.vertices[c],mesh.vertices[a],mesh.vertices[v])};
+                                if(o[0]<0.0||o[1]<0.0||o[2]<0.0) continue;        // not in this one
+                                int nz=(o[0]==0.0)+(o[1]==0.0)+(o[2]==0.0);
+                                if(nz==0){
+                                    // strictly inside: 1 -> 3
+                                    newTris[k]={a,b,v};
+                                    newTris.push_back({b,c,v});
+                                    newTris.push_back({c,a,v});
+                                    placed=true;
+                                } else if(nz==1){
+                                    // on one edge (e0,e1), apex ap: split it and the
+                                    // triangle on the other side of that edge, 2 -> 4
+                                    int e0,e1,ap;
+                                    if(o[0]==0.0){ e0=a; e1=b; ap=c; }
+                                    else if(o[1]==0.0){ e0=b; e1=c; ap=a; }
+                                    else { e0=c; e1=a; ap=b; }
+                                    if((e0==su&&e1==sv)||(e0==sv&&e1==su)) break;   // on the segment itself
+                                    int k2=-1, ap2=-1;
+                                    for(size_t m=0;m<newTris.size() && k2<0;m++){
+                                        if(m==k) continue;
+                                        for(int j=0;j<3;j++)
+                                            if(newTris[m][j]==e1 && newTris[m][(j+1)%3]==e0){
+                                                k2=(int)m; ap2=newTris[m][(j+2)%3]; break;
+                                            }
+                                    }
+                                    if(k2<0) break;                               // on the corridor boundary
+                                    newTris[k]={e0,v,ap};
+                                    newTris[k2]={e1,v,ap2};
+                                    newTris.push_back({v,e1,ap});
+                                    newTris.push_back({v,e0,ap2});
+                                    placed=true;
+                                } else break;                                     // coincides with a vertex
+                            }
+                            if(!placed){ newTris.clear(); break; }
                         }
                     }
 
