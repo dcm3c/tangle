@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.27
-// 02 Dec 2026
+// Version 0.4.28
+// 03 Dec 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -2138,13 +2138,13 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
     // Segment index for the encroachment test: which segments have a given
     // point inside their diametral circle?
     //
-    // Every segment is stored ONCE, in a multi-level cell index. A segment of
-    // length D (its circle's diameter) goes to level e, where 2^e is the
-    // smallest power of two above D, in the cell of size c = 2^(e+1) that holds
-    // the circle's centre. Since c > 2D, a point inside the circle is within
-    // c/4 of the centre, so the centre's cell is one of the (at most 2 x 2)
-    // cells overlapping the square of half-side c/4 around the point. A query
-    // looks at those cells on each level that currently holds segments.
+    // Every segment is stored ONCE, in a multi-level cell index: a quadtree
+    // addressed by bit shifts. A segment goes to the level whose cells are more
+    // than twice its length (its circle's diameter), in the cell that holds its
+    // midpoint. A point inside the circle is then within a quarter cell of that
+    // midpoint, so the midpoint's cell is one of the (at most 2 x 2) cells
+    // overlapping the square of half-side a quarter cell around the point. A
+    // query looks at those cells on each level that currently holds segments.
     //
     // This replaces a uniform grid that registered a segment in EVERY cell under
     // its circle's bounding square. A long thin layer's side then sat in nearly
@@ -2153,60 +2153,139 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
     // (83% of the run on a 200-layer laminated stack). Here a split is one
     // removal and two insertions whatever the lengths, and there is no cell
     // size, cell count or padding to choose, so nothing depends on the units.
-    struct SegCell {
-        int e; long long ix, iy;
-        bool operator==(const SegCell& o) const { return e==o.e && ix==o.ix && iy==o.iy; }
+    // Integer addressing. Every coordinate is mapped once to an integer in
+    // [0, QMAX] across the model's bounding box (same scale in x and y). A level
+    // is a shift s: its cells are 2^s units wide, and a cell index is simply
+    // (coordinate >> s). A segment of length D units goes to the smallest s with
+    // 2^s >= 2*D + 8, in the cell of its midpoint. A point inside the segment's
+    // diametral circle is then within 2^s/4 units of that midpoint even after
+    // rounding (the +8 covers two units of rounding on each), so the query window
+    // [X - 2^s/4, X + 2^s/4] holds it and spans at most two cells per axis.
+    // The integers only choose which cells to look in; the encroachment test
+    // itself is still done on the true coordinates.
+    const double QMAX=2147483000.0;              // just under 2^31
+    double ibx0=1e300, iby0=1e300, ibx1=-1e300, iby1=-1e300;
+    for(const auto& v:mesh.vertices){
+        ibx0=std::min(ibx0,v.x); ibx1=std::max(ibx1,v.x);
+        iby0=std::min(iby0,v.y); iby1=std::max(iby1,v.y);
+    }
+    double qext=std::max(ibx1-ibx0, iby1-iby0);
+    const double qscale=(qext>0.0) ? QMAX/qext : 1.0;
+    // Clamped: a candidate point can lie outside the box, and moving it onto the
+    // box edge only brings it closer to every midpoint, so the window still works.
+    auto quant=[&](double v, double v0)->long long{
+        double t=(v-v0)*qscale;
+        if(!(t>0.0)) return 0;
+        if(t>QMAX) return (long long)QMAX;
+        return (long long)t;                     // t >= 0: truncation is floor
     };
-    struct SegCellHash {
-        size_t operator()(const SegCell& k) const {
-            unsigned long long h=(unsigned long long)k.ix*0x9E3779B97F4A7C15ULL;
-            h^=((unsigned long long)k.iy+0x7F4A7C159E3779B9ULL+(h<<6)+(h>>2));
-            h*=0xBF58476D1CE4E5B9ULL;
-            h^=(unsigned long long)(k.e+2048)*0x94D049BB133111EBULL;
-            return (size_t)(h^(h>>31));
-        }
+    const long long qXmax=quant(ibx1,ibx0), qYmax=quant(iby1,iby0);
+
+    // Storage. Each level keeps one list head per cell: a direct-indexed array
+    // when the level has few enough cells, else a hash of the occupied cells
+    // (only the finest levels of a strongly graded model need that). The segments
+    // of a cell are an intrusive doubly linked list, so add and remove are O(1)
+    // with no allocation. Order inside a cell is irrelevant: findEncroached takes
+    // the lowest-numbered hit.
+    struct SegLevel {
+        int sft=0; long long quarter=0; int count=0;
+        bool dense=false; long long nx=1, ny=1;
+        std::vector<int> head;                               // dense: nx*ny heads
+        std::unordered_map<unsigned long long,int> hhead;    // sparse: occupied cells
     };
-    std::unordered_map<SegCell,std::vector<int>,SegCellHash> segIndex;
-    segIndex.reserve(mesh.segments.size()*4+64);
-    std::vector<SegCell> segCellOf(mesh.segments.size(), SegCell{INT_MIN,0,0}); // INT_MIN = not stored
-    // Levels in use: count per level, and the sorted list the query walks.
-    std::map<int,int> levelCount;
-    std::vector<int> activeLevels;
+    std::vector<SegLevel> levels(40);        // indexed by shift; allocated on first use
+    std::vector<int> activeLevels;           // shifts with count>0, ascending
     auto rebuildLevels=[&](){
         activeLevels.clear();
-        for(auto& kv:levelCount) activeLevels.push_back(kv.first);
+        for(int k=0;k<(int)levels.size();k++) if(levels[k].count>0) activeLevels.push_back(k);
+    };
+    std::vector<int> segNext(mesh.segments.size(),-1), segPrev(mesh.segments.size(),-1);
+    std::vector<int> segLev(mesh.segments.size(),-1);            // -1 = not stored
+    std::vector<unsigned long long> segCell(mesh.segments.size(),0);
+    const long long DENSE_CELL_CAP=2000000;
+
+    auto headRef=[&](SegLevel& L, long long ix, long long iy)->int&{
+        if(L.dense) return L.head[(size_t)(ix*L.ny+iy)];
+        unsigned long long key=((unsigned long long)ix<<32)|(unsigned long long)iy;
+        auto it=L.hhead.find(key);
+        if(it==L.hhead.end()) it=L.hhead.emplace(key,-1).first;
+        return it->second;
     };
 
     auto gridAddSeg=[&](int si){
-        if((int)segCellOf.size()<=si) segCellOf.resize(si+1, SegCell{INT_MIN,0,0});
+        if((int)segLev.size()<=si){
+            segLev.resize(si+1,-1); segNext.resize(si+1,-1); segPrev.resize(si+1,-1); segCell.resize(si+1,0);
+        }
         auto& s=mesh.segments[si];
-        if(s.no_split){ segCellOf[si].e=INT_MIN; return; }   // never encroached: not indexed
+        segLev[si]=-1;
+        if(s.no_split) return;                   // never encroached: not indexed
         auto& sa=mesh.vertices[s.v0]; auto& sb=mesh.vertices[s.v1];
         double D=std::sqrt((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y));
-        if(!(D>0.0)){ segCellOf[si].e=INT_MIN; return; }
-        int e; std::frexp(D,&e);                 // D = m*2^e, m in [0.5,1): D < 2^e
-        double c=std::ldexp(1.0,e+1);            // cell size, c > 2D
-        SegCell k{e,(long long)std::floor((sa.x+sb.x)*0.5/c),(long long)std::floor((sa.y+sb.y)*0.5/c)};
-        segIndex[k].push_back(si);
-        segCellOf[si]=k;
-        if(++levelCount[e]==1) rebuildLevels();
+        if(!(D>0.0)) return;
+        double need=2.0*D*qscale+9.0;            // cell width must reach 2*D + 8 units
+        // Levels are two octaves apart. A query does a fixed amount of work per
+        // level in use, so halving the number of levels matters more on ordinary
+        // meshes than the slightly fuller cells cost (measured: parity with the
+        // old uniform grid there; at one octave about 3% slower).
+        int sft=4;
+        while(sft<39 && (double)(1LL<<sft)<need) sft+=2;
+        SegLevel& L=levels[sft];
+        if(L.sft==0){                            // first use of this level
+            L.sft=sft; L.quarter=(1LL<<sft)/4;
+            L.nx=(qXmax>>sft)+1; L.ny=(qYmax>>sft)+1;
+            L.dense=(L.nx*L.ny<=DENSE_CELL_CAP);
+            if(L.dense) L.head.assign((size_t)(L.nx*L.ny),-1);
+        }
+        long long ix=quant((sa.x+sb.x)*0.5,ibx0)>>sft, iy=quant((sa.y+sb.y)*0.5,iby0)>>sft;
+        int& h=headRef(L,ix,iy);
+        segNext[si]=h; segPrev[si]=-1;
+        if(h>=0) segPrev[h]=si;
+        h=si;
+        segLev[si]=sft; segCell[si]=((unsigned long long)ix<<32)|(unsigned long long)iy;
+        if(++L.count==1) rebuildLevels();
     };
     auto gridRemoveSeg=[&](int si){
-        if(si>=(int)segCellOf.size()) return;
-        SegCell k=segCellOf[si];
-        if(k.e==INT_MIN) return;
-        auto it=segIndex.find(k);
-        if(it!=segIndex.end()){
-            auto& v=it->second;
-            v.erase(std::remove(v.begin(),v.end(),si),v.end());
-            if(v.empty()) segIndex.erase(it);
-        }
-        segCellOf[si].e=INT_MIN;
-        auto lc=levelCount.find(k.e);
-        if(lc!=levelCount.end() && --lc->second==0){ levelCount.erase(lc); rebuildLevels(); }
+        if(si>=(int)segLev.size()) return;
+        int sft=segLev[si];
+        if(sft<0) return;
+        SegLevel& L=levels[sft];
+        int nx_=segNext[si], pv=segPrev[si];
+        if(pv>=0) segNext[pv]=nx_;
+        else headRef(L,(long long)(segCell[si]>>32),(long long)(segCell[si]&0xFFFFFFFFULL))=nx_;
+        if(nx_>=0) segPrev[nx_]=pv;
+        segNext[si]=segPrev[si]=-1; segLev[si]=-1;
+        if(--L.count==0) rebuildLevels();
     };
 
     for(int si=0;si<(int)mesh.segments.size();si++) gridAddSeg(si);
+
+    // A triangle recently seen at each vertex, kept only as a starting HINT for
+    // point location. The partner of a periodic segment is split far from the
+    // triangle being fixed; located with no hint, the search started at triangle
+    // 0 and usually fell through to a scan of every triangle (65% of refinement
+    // time on a periodic model with 630 such splits). A stale entry is harmless:
+    // it is still a live triangle near the vertex, and the walk does the rest.
+    std::vector<int> vertTri(mesh.vertices.size(), -1);
+    for(int ti=0;ti<(int)mesh.triangles.size();ti++){
+        const auto& tr=mesh.triangles[ti]; if(tr.v[0]<0) continue;
+        for(int j=0;j<3;j++) vertTri[tr.v[j]]=ti;
+    }
+    auto noteTris=[&](const std::vector<int>& tl){
+        if(vertTri.size()<mesh.vertices.size()) vertTri.resize(mesh.vertices.size(), -1);
+        for(int ti:tl){
+            if(ti<0||ti>=(int)mesh.triangles.size()) continue;
+            const auto& tr=mesh.triangles[ti]; if(tr.v[0]<0) continue;
+            for(int j=0;j<3;j++) vertTri[tr.v[j]]=ti;
+        }
+    };
+    auto hintNear=[&](int si)->int{
+        for(int v : {mesh.segments[si].v0, mesh.segments[si].v1}){
+            if(v<0||v>=(int)vertTri.size()) continue;
+            int ti=vertTri[v];
+            if(ti>=0 && ti<(int)mesh.triangles.size() && mesh.triangles[ti].v[0]>=0) return ti;
+        }
+        return -1;
+    };
 
     // Precomputed diametral-circle (center, squared radius) per segment, so the
     // encroachment query reads one contiguous 24-byte record instead of loading
@@ -2403,6 +2482,7 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
             return -1;
         }
         steinerCount++;
+        noteTris(outAffected);
         // Propagate shell membership: if either endpoint belongs to an
         // acute-angle shell, the midpoint inherits that membership.
         shellApex.resize(mesh.vertices.size(), -1);
@@ -2461,7 +2541,7 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
             std::vector<int> partnerAffected;
             // Partner runs the opposite way (CDT orientation, see Segment), so
             // the same point along the boundary is at 1-t from its v0.
-            int partnerMid=splitSegmentCore(partnerSi, partnerAffected, -1, 1.0-tUsed);
+            int partnerMid=splitSegmentCore(partnerSi, partnerAffected, hintNear(partnerSi), 1.0-tUsed);
             if(partnerMid>=0){
                 int pNewSi=(int)mesh.segments.size()-1; // p2 of the partner split
                 // si: v0->mid, newSi: mid->v1; partnerSi: pv0->pmid, pNewSi: pmid->pv1.
@@ -2491,14 +2571,21 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
     // retuned or replaced without moving a single mesh.
     auto findEncroached=[&](double px, double py) -> int {
         int best=-1;
-        for(int e : activeLevels){
-            double c=std::ldexp(1.0,e+1), q=0.25*c;
-            long long x0=(long long)std::floor((px-q)/c), x1=(long long)std::floor((px+q)/c);
-            long long y0=(long long)std::floor((py-q)/c), y1=(long long)std::floor((py+q)/c);
+        const long long X=quant(px,ibx0), Y=quant(py,iby0);   // the only float work per query
+        for(int sft : activeLevels){
+            const SegLevel& L=levels[sft];
+            long long x0=(X>L.quarter ? X-L.quarter : 0)>>sft, x1=(X+L.quarter)>>sft;
+            long long y0=(Y>L.quarter ? Y-L.quarter : 0)>>sft, y1=(Y+L.quarter)>>sft;
+            if(x1>=L.nx) x1=L.nx-1;
+            if(y1>=L.ny) y1=L.ny-1;
             for(long long ix=x0;ix<=x1;ix++) for(long long iy=y0;iy<=y1;iy++){
-                auto it=segIndex.find(SegCell{e,ix,iy});
-                if(it==segIndex.end()) continue;
-                for(int si:it->second){
+                int si;
+                if(L.dense) si=L.head[(size_t)(ix*L.ny+iy)];
+                else {
+                    auto it=L.hhead.find(((unsigned long long)ix<<32)|(unsigned long long)iy);
+                    si=(it==L.hhead.end())?-1:it->second;
+                }
+                for(;si>=0;si=segNext[si]){
                     if(best>=0 && si>best) continue;
                     auto& b=segBounds[si]; // no_split folded in as r2=-1 sentinel
                     double dd2=(px-b.cx)*(px-b.cx)+(py-b.cy)*(py-b.cy);
@@ -2820,6 +2907,7 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
         affected.clear();
         int newPt=insertPointLawson(mesh,np,badIdx,constrainedEdges,affected,&flipBuf,guardDist2);
         if(newPt<0){ dbgFail++; continue; }
+        noteTris(affected);
 
         steinerCount++;
         dbgInsert++;

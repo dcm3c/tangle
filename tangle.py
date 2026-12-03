@@ -2273,6 +2273,34 @@ def refine_quality(mesh, opts, n_input_verts):
 
     # Vertex -> constrained-subsegment neighbor vertices, maintained across
     # splits. Used by the corner-aligned split rule (split_fraction) below.
+    # A triangle recently seen at each vertex, kept only as a starting HINT for
+    # point location. The partner of a periodic segment is split far from the
+    # triangle being fixed; located with no hint, the search started at triangle
+    # 0 and usually fell through to a scan of every triangle. A stale entry is
+    # harmless: it is still a live triangle near the vertex.
+    vert_tri = [-1] * len(mesh.vertices)
+    for ti, tr in enumerate(mesh.triangles):
+        if tr.v[0] >= 0:
+            vert_tri[tr.v[0]] = vert_tri[tr.v[1]] = vert_tri[tr.v[2]] = ti
+
+    def note_tris(tl):
+        while len(vert_tri) < len(mesh.vertices):
+            vert_tri.append(-1)
+        nt = len(mesh.triangles)
+        for ti in tl:
+            if 0 <= ti < nt:
+                tr = mesh.triangles[ti]
+                if tr.v[0] >= 0:
+                    vert_tri[tr.v[0]] = vert_tri[tr.v[1]] = vert_tri[tr.v[2]] = ti
+
+    def hint_near(si):
+        for v in (mesh.segments[si].v0, mesh.segments[si].v1):
+            if 0 <= v < len(vert_tri):
+                ti = vert_tri[v]
+                if 0 <= ti < len(mesh.triangles) and mesh.triangles[ti].v[0] >= 0:
+                    return ti
+        return -1
+
     seg_adj = [[] for _ in range(len(mesh.vertices))]
     for s in mesh.segments:
         seg_adj[s.v0].append(s.v1)
@@ -2406,6 +2434,7 @@ def refine_quality(mesh, opts, n_input_verts):
             grid_add_seg(si)
             return -1
         steiner_count[0] += 1
+        note_tris(out_affected)
         # Propagate shell membership for acute-angle wedge tracking
         while len(shell_apex) <= mid_idx:
             shell_apex.append(-1)
@@ -2462,7 +2491,8 @@ def refine_quality(mesh, opts, n_input_verts):
             partner_affected = []
             # Partner runs the opposite way (CDT orientation, see Segment), so
             # the same point along the boundary is at 1-t from its v0.
-            partner_mid = split_segment_core(partner_si, partner_affected, -1, 1.0 - t_used)
+            partner_mid = split_segment_core(partner_si, partner_affected,
+                                             hint_near(partner_si), 1.0 - t_used)
             if partner_mid >= 0:
                 p_new_si = len(mesh.segments) - 1  # p2 of the partner split
                 # si: v0->mid, new_si: mid->v1; partner_si: pv0->pmid, p_new_si: pmid->pv1.
@@ -2740,6 +2770,7 @@ def refine_quality(mesh, opts, n_input_verts):
             continue
 
         steiner_count[0] += 1
+        note_tris(affected)
         dbg_insert += 1
 
         # Re-check only the affected triangles.  insert_point_lawson records every
