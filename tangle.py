@@ -9,8 +9,8 @@ Author: David Meeker
 Generated with the assistance of Claude Code
 Translated from tangle.cpp
 
-Version 0.4.25
-30 Nov 2026
+Version 0.4.26
+02 Dec 2026
 
 Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 
