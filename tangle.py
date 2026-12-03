@@ -2186,10 +2186,17 @@ def refine_quality(mesh, opts, n_input_verts):
                     acute_apices.add(vi)
     shell_apex = [-1] * len(mesh.vertices)
 
-    gxmin -= 1
-    gymin -= 1
-    gxmax += 1
-    gymax += 1
+    # Pad the grid's box by 1% of the model's larger extent, not by an absolute
+    # 1 unit: a small model (one drawn in metres, say 0.02 x 0.008) then fell
+    # into a handful of cells and every encroachment query scanned a large share
+    # of all segments. The grid must not depend on units.
+    gpad = 0.01 * max(gxmax - gxmin, gymax - gymin)
+    if not gpad > 0.0:
+        gpad = 1.0
+    gxmin -= gpad
+    gymin -= gpad
+    gxmax += gpad
+    gymax += gpad
     # Size the grid so each cell holds ~O(1) segments at the final mesh density,
     # not a fixed 50x50.  Estimate final segment count = (boundary length)/h,
     # h = sqrt(domArea/estTotalTris); target ~sqrt(estSegs) cells/side.  Floor 50

@@ -8,8 +8,8 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.25
-// 30 Nov 2026
+// Version 0.4.26
+// 02 Dec 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
 //
@@ -2140,7 +2140,18 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
         gxmin=std::min(gxmin,v.x); gxmax=std::max(gxmax,v.x);
         gymin=std::min(gymin,v.y); gymax=std::max(gymax,v.y);
     }
-    gxmin-=1; gymin-=1; gxmax+=1; gymax+=1;
+    // Pad the grid's box by 1% of the model's larger extent. The pad used to be
+    // an absolute 1 unit per side, which is harmless for a model tens of units
+    // across but swamps a small one: a model drawn in metres, 0.02 x 0.008, got
+    // a grid spanning 2 x 2, so the whole mesh fell into a handful of cells and
+    // every encroachment query scanned a large share of ALL segments. Refinement
+    // time then grew with the square of the model size, and the same geometry in
+    // millimetres ran several times faster. The grid must not depend on units.
+    {
+        double gpad=0.01*std::max(gxmax-gxmin, gymax-gymin);
+        if(!(gpad>0.0)) gpad=1.0;   // degenerate extent: any positive pad will do
+        gxmin-=gpad; gymin-=gpad; gxmax+=gpad; gymax+=gpad;
+    }
     // Size the grid so each cell holds ~O(1) segments at the FINAL mesh density.
     // A fixed 50x50 leaves ~17 segments/cell on a segment-dense 256k-tri mesh,
     // which made findEncroached ~21% of the refine loop. Estimate the final
