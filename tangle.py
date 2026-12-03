@@ -2186,71 +2186,64 @@ def refine_quality(mesh, opts, n_input_verts):
                     acute_apices.add(vi)
     shell_apex = [-1] * len(mesh.vertices)
 
-    # Pad the grid's box by 1% of the model's larger extent, not by an absolute
-    # 1 unit: a small model (one drawn in metres, say 0.02 x 0.008) then fell
-    # into a handful of cells and every encroachment query scanned a large share
-    # of all segments. The grid must not depend on units.
-    gpad = 0.01 * max(gxmax - gxmin, gymax - gymin)
-    if not gpad > 0.0:
-        gpad = 1.0
-    gxmin -= gpad
-    gymin -= gpad
-    gxmax += gpad
-    gymax += gpad
-    # Size the grid so each cell holds ~O(1) segments at the final mesh density,
-    # not a fixed 50x50.  Estimate final segment count = (boundary length)/h,
-    # h = sqrt(domArea/estTotalTris); target ~sqrt(estSegs) cells/side.  Floor 50
-    # keeps low-segment meshes from over-building; cap 700 bounds memory.
-    g_target = 50
-    b_len = 0.0
-    for s in mesh.segments:
-        sa, sb = mesh.vertices[s.v0], mesh.vertices[s.v1]
-        b_len += math.sqrt((sb.x - sa.x) ** 2 + (sb.y - sa.y) ** 2)
-    dom_a = (gxmax - gxmin) * (gymax - gymin)
-    h = math.sqrt(dom_a / max(1.0, est_total_tris))
-    est_segs = b_len / h if h > 0 else 0.0
-    g = int(math.sqrt(max(1.0, est_segs)))
-    if g > g_target:
-        g_target = g
-    if g_target > 700:
-        g_target = 700
-    g_nx, g_ny = g_target, g_target
-    gcell = max((gxmax - gxmin) / g_nx, (gymax - gymin) / g_ny)
-    g_nx = int((gxmax - gxmin) / gcell) + 1
-    g_ny = int((gymax - gymin) / gcell) + 1
+    # Segment index for the encroachment test: which segments have a given
+    # point inside their diametral circle?
+    #
+    # Every segment is stored ONCE, in a multi-level cell index. A segment of
+    # length D (its circle's diameter) goes to level e, where 2^e is the
+    # smallest power of two above D, in the cell of size c = 2^(e+1) that holds
+    # the circle's centre. Since c > 2D, a point inside the circle is within
+    # c/4 of the centre, so the centre's cell is one of the (at most 2 x 2)
+    # cells overlapping the square of half-side c/4 around the point. A query
+    # looks at those cells on each level that currently holds segments.
+    #
+    # This replaces a uniform grid that registered a segment in EVERY cell under
+    # its circle's bounding square: a long thin layer's side sat in nearly the
+    # whole grid and was erased from every cell at its first split (quadratic
+    # bookkeeping on laminated models). Here a split is one removal and two
+    # insertions whatever the lengths, and there is no cell size, cell count or
+    # padding to choose, so nothing depends on the units.
+    seg_index = {}        # (e, ix, iy) -> [segment indices]
+    seg_cell_of = {}      # segment index -> its key
+    level_count = {}      # e -> number of segments on that level
+    active_levels = []    # sorted levels in use, as (e, cell size, quarter cell)
 
-    seg_grid = {}
+    def rebuild_levels():
+        active_levels[:] = [(e, math.ldexp(1.0, e + 1), 0.25 * math.ldexp(1.0, e + 1))
+                            for e in sorted(level_count)]
 
     def grid_add_seg(si):
         s = mesh.segments[si]
+        if s.no_split:
+            return  # AGE chords are never encroached: not indexed
         sa, sb = mesh.vertices[s.v0], mesh.vertices[s.v1]
-        mx, my = (sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5
-        r = math.sqrt((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y)) * 0.5
-        cx0 = max(0, int((mx - r - gxmin) / gcell))
-        cy0 = max(0, int((my - r - gymin) / gcell))
-        cx1 = min(g_nx - 1, int((mx + r - gxmin) / gcell))
-        cy1 = min(g_ny - 1, int((my + r - gymin) / gcell))
-        for cx in range(cx0, cx1 + 1):
-            for cy in range(cy0, cy1 + 1):
-                key = cx * g_ny + cy
-                seg_grid.setdefault(key, []).append(si)
+        d = math.sqrt((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y))
+        if not d > 0.0:
+            return
+        e = math.frexp(d)[1]             # d = m*2^e, m in [0.5,1): d < 2^e
+        c = math.ldexp(1.0, e + 1)       # cell size, c > 2d
+        key = (e, math.floor((sa.x + sb.x) * 0.5 / c), math.floor((sa.y + sb.y) * 0.5 / c))
+        seg_index.setdefault(key, []).append(si)
+        seg_cell_of[si] = key
+        level_count[e] = level_count.get(e, 0) + 1
+        if level_count[e] == 1:
+            rebuild_levels()
 
     def grid_remove_seg(si):
-        s = mesh.segments[si]
-        sa, sb = mesh.vertices[s.v0], mesh.vertices[s.v1]
-        mx, my = (sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5
-        r = math.sqrt((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y)) * 0.5
-        cx0 = max(0, int((mx - r - gxmin) / gcell))
-        cy0 = max(0, int((my - r - gymin) / gcell))
-        cx1 = min(g_nx - 1, int((mx + r - gxmin) / gcell))
-        cy1 = min(g_ny - 1, int((my + r - gymin) / gcell))
-        for cx in range(cx0, cx1 + 1):
-            for cy in range(cy0, cy1 + 1):
-                key = cx * g_ny + cy
-                if key in seg_grid:
-                    lst = seg_grid[key]
-                    if si in lst:
-                        lst.remove(si)
+        key = seg_cell_of.pop(si, None)
+        if key is None:
+            return
+        lst = seg_index.get(key)
+        if lst is not None:
+            if si in lst:
+                lst.remove(si)
+            if not lst:
+                del seg_index[key]
+        e = key[0]
+        level_count[e] -= 1
+        if level_count[e] == 0:
+            del level_count[e]
+            rebuild_levels()
 
     # edge_to_seg map: edge_key -> segment index (for PBC partner lookup)
     edge_to_seg = {}
@@ -2489,33 +2482,35 @@ def refine_quality(mesh, opts, n_input_verts):
         return True
 
     def find_encroached(px, py):
-        gcx = max(0, min(g_nx - 1, int((px - gxmin) / gcell)))
-        gcy = max(0, min(g_ny - 1, int((py - gymin) / gcell)))
-        for ddx in range(-1, 2):
-            for ddy in range(-1, 2):
-                cx, cy = gcx + ddx, gcy + ddy
-                if cx < 0 or cx >= g_nx or cy < 0 or cy >= g_ny:
-                    continue
-                key = cx * g_ny + cy
-                if key not in seg_grid:
-                    continue
-                for si in seg_grid[key]:
-                    s = mesh.segments[si]
-                    if s.no_split:
-                        continue  # AGE chords must stay uniformly spaced
-                    sa, sb = mesh.vertices[s.v0], mesh.vertices[s.v1]
-                    mx2, my2 = (sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5
-                    sr2 = ((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y)) * 0.25
-                    dd2 = (px-mx2)*(px-mx2)+(py-my2)*(py-my2)
-                    if dd2 < sr2:
-                        side = seg_side[si]
-                        if side == 1 or side == 2:
-                            o = orient2d_xy(sa.x, sa.y, sb.x, sb.y, px, py)
-                            # On the unmeshed side: not an encroachment.
-                            if (side == 1 and o < 0.0) or (side == 2 and o > 0.0):
-                                continue
-                        return si
-        return -1
+        """The LOWEST-NUMBERED segment the point encroaches, or -1. A canonical
+        choice (not whichever the index meets first) makes the mesh independent
+        of how the segments are indexed."""
+        best = -1
+        for e, c, q in active_levels:
+            x0, x1 = math.floor((px - q) / c), math.floor((px + q) / c)
+            y0, y1 = math.floor((py - q) / c), math.floor((py + q) / c)
+            for ix in range(x0, x1 + 1):
+                for iy in range(y0, y1 + 1):
+                    lst = seg_index.get((e, ix, iy))
+                    if lst is None:
+                        continue
+                    for si in lst:
+                        if best >= 0 and si > best:
+                            continue
+                        s = mesh.segments[si]
+                        sa, sb = mesh.vertices[s.v0], mesh.vertices[s.v1]
+                        mx2, my2 = (sa.x + sb.x) * 0.5, (sa.y + sb.y) * 0.5
+                        sr2 = ((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y)) * 0.25
+                        dd2 = (px-mx2)*(px-mx2)+(py-my2)*(py-my2)
+                        if dd2 < sr2:
+                            side = seg_side[si]
+                            if side == 1 or side == 2:
+                                o = orient2d_xy(sa.x, sa.y, sb.x, sb.y, px, py)
+                                # On the unmeshed side: not an encroachment.
+                                if (side == 1 and o < 0.0) or (side == 2 and o > 0.0):
+                                    continue
+                            best = si
+        return best
 
     def walk_blocked(start_tri, px, py):
         """Walk straight from start_tri toward (px,py); return the segment index

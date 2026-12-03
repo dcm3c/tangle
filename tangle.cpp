@@ -8,7 +8,7 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.26
+// Version 0.4.27
 // 02 Dec 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
@@ -2135,80 +2135,75 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
 
     EdgeSet constrainedEdges;
     for(auto& s:mesh.segments) constrainedEdges.insert(edgeKey(s.v0,s.v1));
-    double gxmin=1e30,gxmax=-1e30,gymin=1e30,gymax=-1e30;
-    for(auto& v:mesh.vertices){
-        gxmin=std::min(gxmin,v.x); gxmax=std::max(gxmax,v.x);
-        gymin=std::min(gymin,v.y); gymax=std::max(gymax,v.y);
-    }
-    // Pad the grid's box by 1% of the model's larger extent. The pad used to be
-    // an absolute 1 unit per side, which is harmless for a model tens of units
-    // across but swamps a small one: a model drawn in metres, 0.02 x 0.008, got
-    // a grid spanning 2 x 2, so the whole mesh fell into a handful of cells and
-    // every encroachment query scanned a large share of ALL segments. Refinement
-    // time then grew with the square of the model size, and the same geometry in
-    // millimetres ran several times faster. The grid must not depend on units.
-    {
-        double gpad=0.01*std::max(gxmax-gxmin, gymax-gymin);
-        if(!(gpad>0.0)) gpad=1.0;   // degenerate extent: any positive pad will do
-        gxmin-=gpad; gymin-=gpad; gxmax+=gpad; gymax+=gpad;
-    }
-    // Size the grid so each cell holds ~O(1) segments at the FINAL mesh density.
-    // A fixed 50x50 leaves ~17 segments/cell on a segment-dense 256k-tri mesh,
-    // which made findEncroached ~21% of the refine loop. Estimate the final
-    // segment count = (current boundary length) / (mesh size h), and target
-    // ~sqrt(estSegs) cells/side. The 50 floor keeps low-segment meshes (where
-    // 50x50 is already fine) from over-building a mostly-empty grid; the 700 cap
-    // bounds memory.
-    int gTarget=50;
-    {
-        double bLen=0;
-        for(auto& s:mesh.segments){ auto&a=mesh.vertices[s.v0]; auto&b=mesh.vertices[s.v1];
-            bLen+=std::sqrt((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y)); }
-        double domA=(gxmax-gxmin)*(gymax-gymin);
-        double h=std::sqrt(domA/std::max(1.0,estTotalTris)); // characteristic mesh size
-        double estSegs = (h>0) ? bLen/h : 0;
-        int g=(int)std::sqrt(std::max(1.0,estSegs));
-        if(g>gTarget) gTarget=g;
-        if(gTarget>700) gTarget=700;
-    }
-    int gNX=gTarget, gNY=gTarget;
-    double gcell=std::max((gxmax-gxmin)/gNX,(gymax-gymin)/gNY);
-    gNX=(int)((gxmax-gxmin)/gcell)+1;
-    gNY=(int)((gymax-gymin)/gcell)+1;
-
-    // Flat fixed-size grid (gNX*gNY cells) — direct indexing by cx*gNY+cy
-    // avoids a hash lookup on every cell touch in the encroachment query.
-    std::vector<std::vector<int>> segGrid(gNX*gNY);
+    // Segment index for the encroachment test: which segments have a given
+    // point inside their diametral circle?
+    //
+    // Every segment is stored ONCE, in a multi-level cell index. A segment of
+    // length D (its circle's diameter) goes to level e, where 2^e is the
+    // smallest power of two above D, in the cell of size c = 2^(e+1) that holds
+    // the circle's centre. Since c > 2D, a point inside the circle is within
+    // c/4 of the centre, so the centre's cell is one of the (at most 2 x 2)
+    // cells overlapping the square of half-side c/4 around the point. A query
+    // looks at those cells on each level that currently holds segments.
+    //
+    // This replaces a uniform grid that registered a segment in EVERY cell under
+    // its circle's bounding square. A long thin layer's side then sat in nearly
+    // the whole grid and was erased from every cell at its first split, each
+    // erase scanning a list of the other long segments: quadratic bookkeeping
+    // (83% of the run on a 200-layer laminated stack). Here a split is one
+    // removal and two insertions whatever the lengths, and there is no cell
+    // size, cell count or padding to choose, so nothing depends on the units.
+    struct SegCell {
+        int e; long long ix, iy;
+        bool operator==(const SegCell& o) const { return e==o.e && ix==o.ix && iy==o.iy; }
+    };
+    struct SegCellHash {
+        size_t operator()(const SegCell& k) const {
+            unsigned long long h=(unsigned long long)k.ix*0x9E3779B97F4A7C15ULL;
+            h^=((unsigned long long)k.iy+0x7F4A7C159E3779B9ULL+(h<<6)+(h>>2));
+            h*=0xBF58476D1CE4E5B9ULL;
+            h^=(unsigned long long)(k.e+2048)*0x94D049BB133111EBULL;
+            return (size_t)(h^(h>>31));
+        }
+    };
+    std::unordered_map<SegCell,std::vector<int>,SegCellHash> segIndex;
+    segIndex.reserve(mesh.segments.size()*4+64);
+    std::vector<SegCell> segCellOf(mesh.segments.size(), SegCell{INT_MIN,0,0}); // INT_MIN = not stored
+    // Levels in use: count per level, and the sorted list the query walks.
+    std::map<int,int> levelCount;
+    std::vector<int> activeLevels;
+    auto rebuildLevels=[&](){
+        activeLevels.clear();
+        for(auto& kv:levelCount) activeLevels.push_back(kv.first);
+    };
 
     auto gridAddSeg=[&](int si){
+        if((int)segCellOf.size()<=si) segCellOf.resize(si+1, SegCell{INT_MIN,0,0});
         auto& s=mesh.segments[si];
+        if(s.no_split){ segCellOf[si].e=INT_MIN; return; }   // never encroached: not indexed
         auto& sa=mesh.vertices[s.v0]; auto& sb=mesh.vertices[s.v1];
-        double mx=(sa.x+sb.x)*0.5, my=(sa.y+sb.y)*0.5;
-        double r2=(sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y);
-        double r=std::sqrt(r2)*0.5;
-        int cx0=std::max(0,(int)((mx-r-gxmin)/gcell));
-        int cy0=std::max(0,(int)((my-r-gymin)/gcell));
-        int cx1=std::min(gNX-1,(int)((mx+r-gxmin)/gcell));
-        int cy1=std::min(gNY-1,(int)((my+r-gymin)/gcell));
-        for(int cx=cx0;cx<=cx1;cx++)
-            for(int cy=cy0;cy<=cy1;cy++)
-                segGrid[cx*gNY+cy].push_back(si);
+        double D=std::sqrt((sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y));
+        if(!(D>0.0)){ segCellOf[si].e=INT_MIN; return; }
+        int e; std::frexp(D,&e);                 // D = m*2^e, m in [0.5,1): D < 2^e
+        double c=std::ldexp(1.0,e+1);            // cell size, c > 2D
+        SegCell k{e,(long long)std::floor((sa.x+sb.x)*0.5/c),(long long)std::floor((sa.y+sb.y)*0.5/c)};
+        segIndex[k].push_back(si);
+        segCellOf[si]=k;
+        if(++levelCount[e]==1) rebuildLevels();
     };
     auto gridRemoveSeg=[&](int si){
-        auto& s=mesh.segments[si];
-        auto& sa=mesh.vertices[s.v0]; auto& sb=mesh.vertices[s.v1];
-        double mx=(sa.x+sb.x)*0.5, my=(sa.y+sb.y)*0.5;
-        double r2=(sb.x-sa.x)*(sb.x-sa.x)+(sb.y-sa.y)*(sb.y-sa.y);
-        double r=std::sqrt(r2)*0.5;
-        int cx0=std::max(0,(int)((mx-r-gxmin)/gcell));
-        int cy0=std::max(0,(int)((my-r-gymin)/gcell));
-        int cx1=std::min(gNX-1,(int)((mx+r-gxmin)/gcell));
-        int cy1=std::min(gNY-1,(int)((my+r-gymin)/gcell));
-        for(int cx=cx0;cx<=cx1;cx++)
-            for(int cy=cy0;cy<=cy1;cy++){
-                auto& v=segGrid[cx*gNY+cy];
-                v.erase(std::remove(v.begin(),v.end(),si),v.end());
-            }
+        if(si>=(int)segCellOf.size()) return;
+        SegCell k=segCellOf[si];
+        if(k.e==INT_MIN) return;
+        auto it=segIndex.find(k);
+        if(it!=segIndex.end()){
+            auto& v=it->second;
+            v.erase(std::remove(v.begin(),v.end(),si),v.end());
+            if(v.empty()) segIndex.erase(it);
+        }
+        segCellOf[si].e=INT_MIN;
+        auto lc=levelCount.find(k.e);
+        if(lc!=levelCount.end() && --lc->second==0){ levelCount.erase(lc); rebuildLevels(); }
     };
 
     for(int si=0;si<(int)mesh.segments.size();si++) gridAddSeg(si);
@@ -2490,31 +2485,39 @@ void refineQuality(Mesh& mesh, const Options& opts, int nInputVerts){
     };
 
     // Check if point (px,py) encroaches any segment; return segment index or -1
+    // Returns the LOWEST-NUMBERED segment the point encroaches, or -1. Taking a
+    // canonical choice (not "whichever the index happens to meet first") makes
+    // the mesh independent of how the segments are indexed: the index can be
+    // retuned or replaced without moving a single mesh.
     auto findEncroached=[&](double px, double py) -> int {
-        int gcx=std::max(0,std::min(gNX-1,(int)((px-gxmin)/gcell)));
-        int gcy=std::max(0,std::min(gNY-1,(int)((py-gymin)/gcell)));
-        // Check nearby grid cells
-        for(int dx=-1;dx<=1;dx++) for(int dy=-1;dy<=1;dy++){
-            int cx=gcx+dx, cy=gcy+dy;
-            if(cx<0||cx>=gNX||cy<0||cy>=gNY) continue;
-            for(int si:segGrid[cx*gNY+cy]){
-                auto& b=segBounds[si]; // no_split folded in as r2=-1 sentinel
-                double dd2=(px-b.cx)*(px-b.cx)+(py-b.cy)*(py-b.cy);
-                if(dd2<b.r2){
-                    unsigned char side=segSide[si];
-                    if(side==1 || side==2){
-                        const auto& sg=mesh.segments[si];
-                        double o=orient2d_xy(mesh.vertices[sg.v0].x,mesh.vertices[sg.v0].y,
-                                             mesh.vertices[sg.v1].x,mesh.vertices[sg.v1].y,
-                                             px,py);
-                        // On the unmeshed side: not an encroachment.
-                        if((side==1 && o<0.0) || (side==2 && o>0.0)) continue;
+        int best=-1;
+        for(int e : activeLevels){
+            double c=std::ldexp(1.0,e+1), q=0.25*c;
+            long long x0=(long long)std::floor((px-q)/c), x1=(long long)std::floor((px+q)/c);
+            long long y0=(long long)std::floor((py-q)/c), y1=(long long)std::floor((py+q)/c);
+            for(long long ix=x0;ix<=x1;ix++) for(long long iy=y0;iy<=y1;iy++){
+                auto it=segIndex.find(SegCell{e,ix,iy});
+                if(it==segIndex.end()) continue;
+                for(int si:it->second){
+                    if(best>=0 && si>best) continue;
+                    auto& b=segBounds[si]; // no_split folded in as r2=-1 sentinel
+                    double dd2=(px-b.cx)*(px-b.cx)+(py-b.cy)*(py-b.cy);
+                    if(dd2<b.r2){
+                        unsigned char side=segSide[si];
+                        if(side==1 || side==2){
+                            const auto& sg=mesh.segments[si];
+                            double o=orient2d_xy(mesh.vertices[sg.v0].x,mesh.vertices[sg.v0].y,
+                                                 mesh.vertices[sg.v1].x,mesh.vertices[sg.v1].y,
+                                                 px,py);
+                            // On the unmeshed side: not an encroachment.
+                            if((side==1 && o<0.0) || (side==2 && o>0.0)) continue;
+                        }
+                        best=si;
                     }
-                    return si;
                 }
             }
         }
-        return -1;
+        return best;
     };
 
     // Visibility walk from a triangle toward a candidate insertion point.
