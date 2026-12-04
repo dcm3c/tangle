@@ -283,6 +283,18 @@ PY3
   check "wedge_pbc .pbc numbering" $ok "$m pairs, $bad not equal-radius in .node numbering"
 fi
 
+# A bare -a applies the regions' own area limits whether or not -A is given, as
+# Triangle does. Through 0.4.28 "-pq30a" without -A ignored them silently.
+if [ -f myExample.poly ]; then
+  "$TANGLE" -pq30Q myExample.poly >/dev/null 2>&1;  n0=$(head -1 myExample.1.node | cut -d' ' -f1)
+  "$TANGLE" -pq30aQ myExample.poly >/dev/null 2>&1; n1=$(head -1 myExample.1.node | cut -d' ' -f1)
+  cp myExample.1.node myExample.bare_a.node
+  "$TANGLE" -pq30aAQ myExample.poly >/dev/null 2>&1
+  cmp -s myExample.bare_a.node myExample.1.node && [ "${n1:-0}" -gt "${n0:-0}" ] && ok=1 || ok=0
+  rm -f myExample.bare_a.node
+  check "region area limit with bare -a" $ok "$n0 nodes without -a, $n1 with -a; same nodes as -aA"
+fi
+
 printf -- "----------------------------------------------------------------------\n"
 printf "PASS=%d  FAIL=%d  SKIP=%d\n" "$pass" "$fail" "$skip"
 [ "$fail" -eq 0 ]

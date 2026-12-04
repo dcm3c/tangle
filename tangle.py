@@ -1583,7 +1583,7 @@ def remove_holes(mesh, opts):
 # ============================================================
 
 def assign_regions(mesh, opts):
-    if not opts.regions or not mesh.regions:
+    if not mesh.regions:
         return
     mesh.rebuild_adjacency()
 
@@ -3701,7 +3701,11 @@ def main():
     build_pbc_twin_from_cdt(mesh)
 
     # 4. Assign regions
-    if opts.regions:
+    # -A asks for the attributes; a bare -a (no number) asks for the regions'
+    # own area limits, which reach the refiner through the same flood.
+    region_areas = (opts.area_limit and not (opts.max_area > 0.0)
+                    and any(r.max_area > 0.0 for r in mesh.regions))
+    if opts.regions or region_areas:
         assign_regions(mesh, opts)
     if not opts.quiet:
         print(f"  Regions: {elapsed():.1f} ms", file=sys.stderr)

@@ -8,7 +8,7 @@
 // Author: David Meeker
 // Generated with the assistance of Claude Code
 //
-// Version 0.4.28
+// Version 0.4.29
 // 03 Dec 2026
 //
 // Supports: -p -P -j -q -e -A -a -z -Q -I -Y options
@@ -1502,7 +1502,8 @@ void removeHoles(Mesh& mesh, const Options& opts){
 // ============================================================
 
 void assignRegions(Mesh& mesh, const Options& opts){
-    if(!opts.regions || mesh.regions.empty()) return;
+    (void)opts;
+    if(mesh.regions.empty()) return;
     mesh.rebuildAdjacency();
 
     EdgeSet segEdges;
@@ -5332,8 +5333,18 @@ static int runMeshPipeline(Mesh& mesh, const Options& opts)
     // 3b. Build PBC twin map from CDT orientation
     buildPbcTwinFromCDT(mesh);
 
-    // 4. Assign regions via flood fill
-    if(opts.regions) assignRegions(mesh, opts);
+    // 4. Assign regions via flood fill. -A asks for the attributes. A bare -a
+    // (no number) asks for the regions' own area limits, and those reach the
+    // refiner through the same flood, so it runs for that too: through 0.4.28
+    // "-pqa" without -A ignored every region limit and returned a coarse
+    // mesh with no warning, where Triangle applies them. The attribute column
+    // is still written only with -A.
+    {
+        bool regionAreas=false;
+        if(opts.area_limit && !(opts.max_area>0.0))
+            for(auto& r:mesh.regions) if(r.max_area>0.0){ regionAreas=true; break; }
+        if(opts.regions || regionAreas) assignRegions(mesh, opts);
+    }
 
     int nInputVerts = (int)mesh.vertices.size();
 
