@@ -72,6 +72,9 @@
  *     limits with different triangles.
  *   - Vertices that tangle adds get point attributes of 0 (Triangle
  *     interpolates them).
+ *   - Point markers are returned as given and do not flag the boundary
+ *     (Triangle sets unmarked boundary points to 1). Use the e option:
+ *     every boundary edge has a marker of at least 1.
  *   - Not thread-safe internally; calls are serialised by a lock.
  */
 #ifndef TANGLE_C_H
@@ -143,9 +146,9 @@ typedef struct TangleResult {
 
     double *pointlist;            /* 2 per point */
     double *pointattributelist;   /* npointattributes per point, or NULL */
-    int    *pointmarkerlist;      /* 1 per point */
-    int     npoints;
-    int     npointattributes;
+    int    *pointmarkerlist;      /* 1 per point: as given; an added point */
+    int     npoints;              /* takes its segment's marker. Boundary  */
+    int     npointattributes;     /* points are NOT set to 1: see edges.   */
 
     int    *trianglelist;         /* 3 per triangle: point indices */
     double *triangleattributelist;/* with A: 1 per triangle */

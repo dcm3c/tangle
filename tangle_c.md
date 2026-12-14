@@ -176,6 +176,14 @@ Notes:
   cleaning, the `j` option and the `R` option all change the numbering.
 - Segments come back split: one input segment may be several output segments,
   each with the original's marker.
+- **Point markers do not flag the boundary.** A point you supplied comes back
+  with the marker you gave it, 0 if you gave none. A point tangle adds on a
+  segment takes that segment's marker, and any other added point gets 0. So a
+  point on the outer boundary is 0 unless you marked it or its segment.
+  Triangle differs: it also gives an unmarked point the marker of a segment
+  it ends, and sets any still-unmarked boundary point to 1. To find the
+  boundary here, ask for edges (`e`) and use `edgemarkerlist`, where every
+  boundary edge is at least 1; its two end points are boundary points.
 - An edge's marker is its segment's marker if it lies on a segment. A boundary
   edge always gets at least 1. An interior edge that is not on a segment gets 0.
 - Points that tangle adds have attributes of 0.
@@ -296,6 +304,8 @@ is discarded.
 | unknown options ignored | refused |
 | `out.holelist` and `out.regionlist` alias the input's | not present in the result |
 | attributes of new points are interpolated | they are 0 |
+| unmarked points on the boundary get marker 1 | they stay 0; use the edge markers |
+| an unmarked point takes the marker of a segment it ends | it stays 0 |
 | `numberofcorners` | not present; always 3 |
 | `r`, `v`, `c`, `o2`, `D`, ... | refused |
 | `C` checks the mesh | refused; see `clean_tolerance` |
@@ -494,8 +504,9 @@ the FEMM reader.
 - **Counts are `int`.** Meshes beyond about 700 million points or triangles are
   refused.
 - **No parallelism** across calls, because of the lock.
-- **Tested with MinGW on Windows only.** Nothing in the code is specific to it,
-  but Linux, macOS and MSVC builds have not been tried.
+- **Tested on Windows only.** Built here with MinGW; a user reports that it
+  builds and runs with MSVC (Visual Studio 2022) from a Cython wrapper. Linux
+  and macOS builds have not been tried.
 
 ## Testing
 
